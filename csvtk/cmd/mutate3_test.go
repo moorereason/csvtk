@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -227,4 +230,157 @@ a2,,a2
 			t.Errorf("test failed:\noptions:\n\t%#v\nwant:\n\t%q\ngot:\n\t%q\n", c.opts, c.expect, output)
 		}
 	}
+}
+
+const benchMutate3Rows = 2000
+
+func writeBenchCSV(b *testing.B, dir, name, content string) string {
+	b.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		b.Fatalf("failed to write benchmark fixture %s: %v", path, err)
+	}
+	return path
+}
+
+func runMutate3Bench(b *testing.B, inputFile string, noHeader bool, opts mutate3Opts) {
+	b.Helper()
+	outFile := filepath.Join(b.TempDir(), "out.csv")
+	opts.Files = []string{inputFile}
+	config := Config{
+		CommentChar:  '#',
+		Delimiter:    ',',
+		NoHeaderRow:  noHeader,
+		NumCPUs:      runtime.NumCPU(),
+		OutDelimiter: ',',
+		OutFile:      outFile,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		doMutate3(config, opts)
+	}
+}
+
+func generateNumericCSV(rows int) string {
+	var sb strings.Builder
+	sb.WriteString("a,b,c,d,e,f,g,h,i,j\n")
+	for r := 0; r < rows; r++ {
+		fmt.Fprintf(&sb, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+			r+1, r*2+1, r%17, r%31, r+10, r+20, r+30, r+40, r+50, r+60)
+	}
+	return sb.String()
+}
+
+func BenchmarkMutate3NumericByName(b *testing.B) {
+	inFile := writeBenchCSV(b, b.TempDir(), "numeric_name.csv", generateNumericCSV(benchMutate3Rows))
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr:      `$a + $b * 2`,
+		Name:         "res",
+		DecimalWidth: 2,
+	})
+}
+
+func BenchmarkMutate3NumericByIndex(b *testing.B) {
+	inFile := writeBenchCSV(b, b.TempDir(), "numeric_index.csv", generateNumericCSV(benchMutate3Rows))
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr:      `$1 + $2`,
+		Name:         "res",
+		DecimalWidth: 2,
+	})
+}
+
+func BenchmarkMutate3DuplicateRefs(b *testing.B) {
+	inFile := writeBenchCSV(b, b.TempDir(), "duplicate_refs.csv", generateNumericCSV(benchMutate3Rows))
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr:      `$1 + $1 * $1`,
+		Name:         "res",
+		DecimalWidth: 2,
+	})
+}
+
+func BenchmarkMutate3NullCoalescence(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("a,b,c,d\n")
+	for r := 0; r < benchMutate3Rows; r++ {
+		if r%2 == 0 {
+			fmt.Fprintf(&sb, ",%d,x%d,y%d\n", r+1, r, r)
+		} else {
+			fmt.Fprintf(&sb, "%d,,x%d,y%d\n", r+1, r, r)
+		}
+	}
+	inFile := writeBenchCSV(b, b.TempDir(), "null_coalescence.csv", sb.String())
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr:      `$a ?? $b`,
+		Name:         "res",
+		DecimalWidth: 2,
+	})
+}
+
+func BenchmarkMutate3ConstantWideCSV(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20\n")
+	for r := 0; r < benchMutate3Rows; r++ {
+		var mixed string
+		switch r % 3 {
+		case 0:
+			mixed = fmt.Sprintf("%d", r)
+		case 1:
+			mixed = fmt.Sprintf("str_%d", r)
+		default:
+			mixed = ""
+		}
+		fmt.Fprintf(&sb, "%s,%d,v%d,%d,%d,s%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+			mixed, r, r, r+1, r+2, r, r+3, r+4, r+5, r+6, r+7, r+8, r+9, r+10, r+11, r+12, r+13, r+14, r+15, r+16)
+	}
+	inFile := writeBenchCSV(b, b.TempDir(), "wide_const.csv", sb.String())
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr: `"const"`,
+		Name:    "tag",
+	})
+}
+
+func BenchmarkMutate3StringConcat(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("id,first,last,dept\n")
+	for r := 0; r < benchMutate3Rows; r++ {
+		fmt.Fprintf(&sb, "%d,First%d,Last%d,Dept%d\n", r+1, r, r, r%10)
+	}
+	inFile := writeBenchCSV(b, b.TempDir(), "strings.csv", sb.String())
+	runMutate3Bench(b, inFile, false, mutate3Opts{
+		ExprStr: `$first + " " + $last`,
+		Name:    "full_name",
+	})
+}
+
+func BenchmarkMutate3PositionalInsertion(b *testing.B) {
+	inFile := writeBenchCSV(b, b.TempDir(), "positional.csv", generateNumericCSV(benchMutate3Rows))
+
+	b.Run("At", func(b *testing.B) {
+		runMutate3Bench(b, inFile, false, mutate3Opts{
+			ExprStr:      `$a + $b * 2`,
+			Name:         "res",
+			DecimalWidth: 2,
+			At:           1,
+		})
+	})
+
+	b.Run("After", func(b *testing.B) {
+		runMutate3Bench(b, inFile, false, mutate3Opts{
+			ExprStr:      `$a + $b * 2`,
+			Name:         "res",
+			DecimalWidth: 2,
+			After:        "a",
+		})
+	})
+
+	b.Run("Before", func(b *testing.B) {
+		runMutate3Bench(b, inFile, false, mutate3Opts{
+			ExprStr:      `$a + $b * 2`,
+			Name:         "res",
+			DecimalWidth: 2,
+			Before:       "b",
+		})
+	})
 }
