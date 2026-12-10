@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/expr-lang/expr/vm"
 )
 
 func TestMutate3(t *testing.T) {
@@ -230,6 +232,185 @@ a2,,a2
 			t.Errorf("test failed:\noptions:\n\t%#v\nwant:\n\t%q\ngot:\n\t%q\n", c.opts, c.expect, output)
 		}
 	}
+}
+
+func TestMutate3ProgramCache(t *testing.T) {
+	t.Run("small_key_hit_and_clear_on_cap", func(t *testing.T) {
+		const nCols = 11
+		params := make(map[string]interface{}, nCols)
+		for i := 0; i < nCols; i++ {
+			params[fmt.Sprintf("${c%02d}", i)] = float64(i)
+		}
+		cache := newMutate3ProgramCache(params)
+		if cache.small == nil || cache.large != nil {
+			t.Fatalf("expected small map for %d keys", nCols)
+		}
+
+		// Insert mutate3ProgramCacheCap + 5 distinct signatures.
+		progs := make([]*vm.Program, mutate3ProgramCacheCap+5)
+		kindsList := make([]map[string]byte, len(progs))
+		for i := range progs {
+			progs[i] = &vm.Program{}
+			kinds := make(map[string]byte, nCols)
+			for bit := 0; bit < nCols; bit++ {
+				if (i>>bit)&1 == 1 {
+					kinds[fmt.Sprintf("${c%02d}", bit)] = 2
+				} else {
+					kinds[fmt.Sprintf("${c%02d}", bit)] = 3
+				}
+			}
+			kindsList[i] = kinds
+			cache.put(kinds, progs[i])
+		}
+
+		if len(cache.small) != 5 {
+			t.Fatalf("expected cache size 5 after clear-on-cap, got %d", len(cache.small))
+		}
+		if _, ok := cache.get(kindsList[0]); ok {
+			t.Fatalf("entry 0: expected eviction after clear-on-cap")
+		}
+		for i := mutate3ProgramCacheCap; i < len(progs); i++ {
+			got, ok := cache.get(kindsList[i])
+			if !ok || got != progs[i] {
+				t.Fatalf("entry %d: expected cache hit after clear-on-cap", i)
+			}
+		}
+	})
+
+	t.Run("large_key_hit_and_clear_on_cap", func(t *testing.T) {
+		const nCols = 35
+		params := make(map[string]interface{}, nCols)
+		for i := 0; i < nCols; i++ {
+			params[fmt.Sprintf("${c%02d}", i)] = float64(i)
+		}
+		cache := newMutate3ProgramCache(params)
+		if cache.large == nil || cache.small != nil {
+			t.Fatalf("expected large map for %d keys", nCols)
+		}
+
+		progs := make([]*vm.Program, mutate3ProgramCacheCap+3)
+		kindsList := make([]map[string]byte, len(progs))
+		for i := range progs {
+			progs[i] = &vm.Program{}
+			kinds := make(map[string]byte, nCols)
+			for col := 0; col < nCols; col++ {
+				if col < 11 && (i>>col)&1 == 1 {
+					kinds[fmt.Sprintf("${c%02d}", col)] = 1
+				} else {
+					kinds[fmt.Sprintf("${c%02d}", col)] = 2
+				}
+			}
+			kindsList[i] = kinds
+			cache.put(kinds, progs[i])
+		}
+
+		if len(cache.large) != 3 {
+			t.Fatalf("expected cache size 3 after clear-on-cap, got %d", len(cache.large))
+		}
+		if _, ok := cache.get(kindsList[0]); ok {
+			t.Fatalf("entry 0: expected eviction after clear-on-cap")
+		}
+		for i := mutate3ProgramCacheCap; i < len(progs); i++ {
+			got, ok := cache.get(kindsList[i])
+			if !ok || got != progs[i] {
+				t.Fatalf("entry %d: expected cache hit after clear-on-cap", i)
+			}
+		}
+	})
+
+	t.Run("boundary_32_vs_33_keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			nCols     int
+			wantSmall bool
+		}{
+			{32, true},
+			{33, false},
+		} {
+			params := make(map[string]interface{}, tc.nCols)
+			kindsA := make(map[string]byte, tc.nCols)
+			kindsB := make(map[string]byte, tc.nCols)
+			for i := 0; i < tc.nCols; i++ {
+				k := fmt.Sprintf("${c%02d}", i)
+				params[k] = float64(i)
+				kindsA[k] = 2
+				kindsB[k] = 2
+			}
+			// Differ only in the first sorted key (highest bits in uint64).
+			kindsB["${c00}"] = 3
+
+			cache := newMutate3ProgramCache(params)
+			if (cache.small != nil) != tc.wantSmall || (cache.large != nil) == tc.wantSmall {
+				t.Fatalf("nCols=%d: unexpected storage small=%v large=%v", tc.nCols, cache.small != nil, cache.large != nil)
+			}
+			pA, pB := &vm.Program{}, &vm.Program{}
+			cache.put(kindsA, pA)
+			cache.put(kindsB, pB)
+			gotA, okA := cache.get(kindsA)
+			gotB, okB := cache.get(kindsB)
+			if !okA || !okB || gotA != pA || gotB != pB || gotA == gotB {
+				t.Fatalf("nCols=%d: expected distinct cached programs for first-key difference", tc.nCols)
+			}
+		}
+	})
+
+	t.Run("getOrCompile_wiring_and_literal_bypass", func(t *testing.T) {
+		params := map[string]interface{}{"${a}": nil, "${b}": 1.0}
+		cache := newMutate3ProgramCache(params)
+		sigA := map[string]byte{"${a}": 1, "${b}": 2}
+		sigB := map[string]byte{"${a}": 2, "${b}": 2}
+
+		compiles := 0
+		compile := func() (*vm.Program, error) {
+			compiles++
+			return &vm.Program{}, nil
+		}
+
+		// A, B, A, B should compile only twice.
+		for _, sig := range []map[string]byte{sigA, sigB, sigA, sigB} {
+			if _, err := cache.getOrCompile(sig, false, compile); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if compiles != 2 {
+			t.Fatalf("expected 2 compiles for A/B/A/B, got %d", compiles)
+		}
+
+		// Literal rows must always compile and never overwrite cached programs.
+		if _, err := cache.getOrCompile(sigA, true, compile); err != nil {
+			t.Fatalf("unexpected error on literal row: %v", err)
+		}
+		if compiles != 3 {
+			t.Fatalf("expected literal row to bypass cache, got %d compiles", compiles)
+		}
+	})
+
+	t.Run("nil_string_key_separation_end_to_end", func(t *testing.T) {
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "in.csv")
+		outPath := filepath.Join(dir, "out.csv")
+		if err := os.WriteFile(inPath, []byte("x,y\na,b\n,b\na,1\n"), 0o600); err != nil {
+			t.Fatalf("write input: %v", err)
+		}
+		doMutate3(Config{
+			CommentChar:  '#',
+			Delimiter:    ',',
+			NumCPUs:      runtime.NumCPU(),
+			OutDelimiter: ',',
+			OutFile:      outPath,
+		}, mutate3Opts{
+			ExprStr: `$x == "a" ? "yes" : ($y ?? "no")`,
+			Files:   []string{inPath},
+			Name:    "res",
+		})
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read output: %v", err)
+		}
+		want := "x,y,res\na,b,yes\n,b,b\na,1,yes\n"
+		if string(got) != want {
+			t.Fatalf("got %q, want %q", string(got), want)
+		}
+	})
 }
 
 const benchMutate3Rows = 2000
