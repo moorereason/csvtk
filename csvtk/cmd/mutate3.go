@@ -248,6 +248,7 @@ func doMutate3(config Config, opts mutate3Opts) {
 		var record2 []string // for output
 		var bindings *expressionBindings
 		var programCache *mutate3ProgramCache
+		var evalVM vm.VM
 		decimalFormat := fmt.Sprintf("%%.%df", opts.DecimalWidth)
 
 		checkFirstLine := true
@@ -372,7 +373,7 @@ func doMutate3(config Config, opts mutate3Opts) {
 			}
 
 			// check result
-			result, err = expr.Run(program, boundParameters)
+			result, err = evalVM.Run(program, boundParameters)
 			if err != nil {
 				checkError(fmt.Errorf("data: %s, err: %s", record.All, err))
 			}
