@@ -366,9 +366,14 @@ func TestMutate3ProgramCache(t *testing.T) {
 		}
 
 		// A, B, A, B should compile only twice.
-		for _, sig := range []map[string]byte{sigA, sigB, sigA, sigB} {
-			if _, err := cache.getOrCompile(sig, false, compile); err != nil {
+		var progA *vm.Program
+		for i, sig := range []map[string]byte{sigA, sigB, sigA, sigB} {
+			p, err := cache.getOrCompile(sig, false, compile)
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if i == 0 {
+				progA = p
 			}
 		}
 		if compiles != 2 {
@@ -382,13 +387,20 @@ func TestMutate3ProgramCache(t *testing.T) {
 		if compiles != 3 {
 			t.Fatalf("expected literal row to bypass cache, got %d compiles", compiles)
 		}
+		gotA, err := cache.getOrCompile(sigA, false, compile)
+		if err != nil {
+			t.Fatalf("unexpected error after literal row: %v", err)
+		}
+		if gotA != progA || compiles != 3 {
+			t.Fatalf("expected cached program for sigA to survive literal row (compiles=%d)", compiles)
+		}
 	})
 
 	t.Run("nil_string_key_separation_end_to_end", func(t *testing.T) {
 		dir := t.TempDir()
 		inPath := filepath.Join(dir, "in.csv")
 		outPath := filepath.Join(dir, "out.csv")
-		if err := os.WriteFile(inPath, []byte("x,y\na,b\n,b\na,1\n"), 0o600); err != nil {
+		if err := os.WriteFile(inPath, []byte("x,y\na,b\n,b\na,1\nc,d\n"), 0o600); err != nil {
 			t.Fatalf("write input: %v", err)
 		}
 		doMutate3(Config{
@@ -406,7 +418,7 @@ func TestMutate3ProgramCache(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read output: %v", err)
 		}
-		want := "x,y,res\na,b,yes\n,b,b\na,1,yes\n"
+		want := "x,y,res\na,b,yes\n,b,b\na,1,yes\nc,d,d\n"
 		if string(got) != want {
 			t.Fatalf("got %q, want %q", string(got), want)
 		}
